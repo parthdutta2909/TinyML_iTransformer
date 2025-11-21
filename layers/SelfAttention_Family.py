@@ -125,9 +125,12 @@ class FlashAttention(nn.Module):
         return O, l, m
 
     def forward(self, queries, keys, values, attn_mask, tau=None, delta=None):
-        res = \
-        self.flash_attention_forward(queries.permute(0, 2, 1, 3), keys.permute(0, 2, 1, 3), values.permute(0, 2, 1, 3),
-                                     attn_mask)[0]
+        res = self.flash_attention_forward(
+            queries.permute(0, 2, 1, 3),
+            keys.permute(0, 2, 1, 3),
+            values.permute(0, 2, 1, 3),
+            attn_mask
+        )[0]
         return res.permute(0, 2, 1, 3).contiguous(), None
 
 
@@ -154,6 +157,66 @@ class FullAttention(nn.Module):
 
         A = self.dropout(torch.softmax(scale * scores, dim=-1))
         V = torch.einsum("bhls,bshd->blhd", A, values)
+
+        if self.output_attention:
+            return (V.contiguous(), A)
+        else:
+            return (V.contiguous(), None)
+
+
+class WindowAttention(nn.Module):
+    """
+    Local (windowed) self-attention:
+    - Each token only attends to tokens within a fixed window in the token dimension.
+    - Same interface as FullAttention so it can be used inside AttentionLayer.
+    NOTE: This implementation still constructs a full [L, S] score matrix and masks
+    out positions beyond the window. Complexity is still O(L^2), but attention is
+    restricted to local neighbors, which can reduce effective computation and
+    memory usage while focusing on the most relevant tokens.
+    """
+    def __init__(self, mask_flag=True, factor=5, scale=None,
+                 attention_dropout=0.1, output_attention=False, window_size=16):
+        super(WindowAttention, self).__init__()
+        self.scale = scale
+        self.mask_flag = mask_flag
+        self.output_attention = output_attention
+        self.dropout = nn.Dropout(attention_dropout)
+        self.window_size = window_size
+
+    def forward(self, queries, keys, values, attn_mask, tau=None, delta=None):
+        """
+        queries: [B, L, H, E]
+        keys:    [B, S, H, E]
+        values:  [B, S, H, D]
+        """
+        B, L, H, E = queries.shape
+        _, S, _, D = values.shape
+        scale = self.scale or 1. / sqrt(E)
+
+        # Standard dot-product scores
+        scores = torch.einsum("blhe,bshe->bhls", queries, keys)  # [B, H, L, S]
+
+        # Local window mask in the token dimension
+        if self.window_size is not None and self.window_size > 0 and L == S:
+            device = queries.device
+            idx = torch.arange(L, device=device)
+            # dist[i, j] = |i - j|
+            dist = (idx[:, None] - idx[None, :]).abs()  # [L, L]
+            window_mask = dist > self.window_size      # True where outside window
+            window_mask = window_mask.unsqueeze(0).unsqueeze(0)  # [1, 1, L, S]
+            scores = scores.masked_fill(window_mask, -np.inf)
+
+        # Optional external mask (e.g., causal or padding)
+        if self.mask_flag and (attn_mask is not None):
+            # attn_mask.mask or boolean tensor broadcastable to [B, H, L, S]
+            if isinstance(attn_mask, TriangularCausalMask) or hasattr(attn_mask, 'mask'):
+                mask_tensor = attn_mask.mask
+            else:
+                mask_tensor = attn_mask
+            scores = scores.masked_fill(mask_tensor, -np.inf)
+
+        A = self.dropout(torch.softmax(scale * scores, dim=-1))  # [B, H, L, S]
+        V = torch.einsum("bhls,bshd->blhd", A, values)           # [B, L, H, D]
 
         if self.output_attention:
             return (V.contiguous(), A)
@@ -324,8 +387,7 @@ class ReformerLayer(nn.Module):
             return torch.cat([queries, torch.zeros([B, fill_len, C]).to(queries.device)], dim=1)
 
     def forward(self, queries, keys, values, attn_mask, tau, delta):
-        # in Reformer: defalut queries=keys
+        # in Reformer: default queries=keys
         B, N, C = queries.shape
         queries = self.attn(self.fit_length(queries))[:, :N, :]
         return queries, None
-
